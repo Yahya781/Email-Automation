@@ -22,9 +22,10 @@ def hunter_out(*a):
     raise RuntimeError("Hunter usage limit reached (credits used up)")
 
 
-def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=False, hkey="h", pkey="p"):
+def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=False, hkey="h", pkey="p", pkey2=None):
     q = FakeQueue(rows)
-    for name, val in (("HUNTER_API_KEY", hkey), ("PROSPEO_API_KEY", pkey)):
+    for name, val in (("HUNTER_API_KEY", hkey), ("PROSPEO_API_KEY", pkey), ("PROSPEO_API_KEY_2", pkey2),
+                      ("PROSPEO_API_KEY_3", None)):
         if val:
             monkeypatch.setenv(name, val)
         else:
@@ -66,7 +67,7 @@ def test_switches_to_prospeo_when_hunter_runs_out_and_retries_that_row(monkeypat
     assert all(set(u[1]) == {"Suggested email", "Email confidence"} for u in ups)  # never Verified email / Status
     out = capsys.readouterr().out
     assert "switching to Prospeo" in out
-    assert "rows checked 3, suggested 3, none found 0, failed 0, credits left 7, via Prospeo 2, Prospeo credits left 99" in out
+    assert "rows checked 3, suggested 3, none found 0, failed 0, credits left 7, via Prospeo 2, Prospeo credits left (key 1: 99)" in out
 
 
 def test_without_prospeo_key_hunter_running_out_still_stops(monkeypatch, capsys):
@@ -87,6 +88,31 @@ def test_prospeo_out_of_credits_stops_cleanly(monkeypatch, capsys):
     assert ups == []
     out = capsys.readouterr().out
     assert "stopping: Prospeo credits used up" in out and "Stopped early: Prospeo credits used up" in out
+
+
+def test_second_prospeo_key_takes_over_and_retries_the_same_row(monkeypatch, capsys):
+    used = []
+
+    def prospeo(f, l, d, k):
+        used.append((d, k))
+        if k == "p1":
+            raise RuntimeError("Prospeo credits used up")
+        return "pro@" + d, "VERIFIED"
+
+    rows = [lead(_row=2), lead(_row=3, Website="https://b.com")]
+    ups = _run(monkeypatch, rows, hunter_out, prospeo, pkey="p1", pkey2="p2")
+    assert used == [("a.com", "p1"), ("a.com", "p2"), ("b.com", "p2")]   # key 1 not tried again once it ran out
+    assert [u[1]["Suggested email"] for u in ups] == ["pro@a.com", "pro@b.com"]
+    out = capsys.readouterr().out
+    assert "switching to Prospeo key 2" in out and "Stopped early" not in out
+    assert "Prospeo credits left (key 1: 99, key 2: 99)" in out
+
+
+def test_all_prospeo_keys_out_stops_cleanly(monkeypatch, capsys):
+    def boom(*a):
+        raise RuntimeError("Prospeo credits used up")
+    assert _run(monkeypatch, [lead()], hunter_out, boom, pkey="p1", pkey2="p2") == []
+    assert "Stopped early: Prospeo credits used up" in capsys.readouterr().out
 
 
 def test_prospeo_failure_is_skipped_without_writing(monkeypatch):

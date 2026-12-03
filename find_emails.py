@@ -293,7 +293,13 @@ def _prospeo_result(r, name, domain, key):
 
 
 def main():
-    hkey, pkey = os.environ.get("HUNTER_API_KEY"), os.environ.get("PROSPEO_API_KEY")
+    hkey = os.environ.get("HUNTER_API_KEY")
+    # Several Prospeo keys allowed: PROSPEO_API_KEY, PROSPEO_API_KEY_2, PROSPEO_API_KEY_3. When one stops (credits
+    # used up, daily limit, bad key), the run moves to the next key and retries the same row.
+    pkeys = [k.strip() for k in (os.environ.get(n) for n in ("PROSPEO_API_KEY", "PROSPEO_API_KEY_2", "PROSPEO_API_KEY_3"))
+             if k and k.strip()]
+    pi = 0
+    pkey = pkeys[0] if pkeys else None
     if not hkey and not pkey:
         log("Neither HUNTER_API_KEY nor PROSPEO_API_KEY is set, nothing to do")
         return
@@ -330,6 +336,11 @@ def main():
                     use_prospeo = True
                     log(f"Hunter stopped ({e}); switching to Prospeo for the rest of this run")
                     continue
+                if on_prospeo and pi + 1 < len(pkeys):  # this Prospeo key ran out: next key, same row
+                    pi += 1
+                    pkey = pkeys[pi]
+                    log(f"Prospeo key {pi} stopped ({e}); switching to Prospeo key {pi + 1}")
+                    continue
                 stopped = str(e)
                 log("stopping:", e)
                 res = False
@@ -353,9 +364,10 @@ def main():
     left = hunter_credits_left(hkey) if hkey else None
     summary = (f"Summary{' (dry run, nothing written)' if DRY else ''}: rows checked {checked}, suggested {suggested}, "
                f"none found {none_found}, failed {failed}, credits left {'unknown' if left is None else left}")
-    if pkey:
-        pleft = prospeo_credits_left(pkey)
-        summary += f", via Prospeo {via_prospeo}, Prospeo credits left {'unknown' if pleft is None else pleft}"
+    if pkeys:
+        lefts = [prospeo_credits_left(k) for k in pkeys]
+        shown = ", ".join(f"key {i + 1}: {'unknown' if v is None else v}" for i, v in enumerate(lefts))
+        summary += f", via Prospeo {via_prospeo}, Prospeo credits left ({shown})"
     log(summary + (f". Stopped early: {stopped}" if stopped else ""))
 
 

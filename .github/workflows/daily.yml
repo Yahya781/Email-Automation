@@ -31,3 +31,5 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
           HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
           PROSPEO_API_KEY: ${{ secrets.PROSPEO_API_KEY }}   # optional: used once Hunter credits run out
+          PROSPEO_API_KEY_2: ${{ secrets.PROSPEO_API_KEY_2 }}   # optional: used once the first Prospeo key runs out
+          PROSPEO_API_KEY_3: ${{ secrets.PROSPEO_API_KEY_3 }}   # optional

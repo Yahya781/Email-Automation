@@ -4,8 +4,8 @@ founder/CEO from the domain's known people) when there is not. Free plan has a s
 
 If PROSPEO_API_KEY is set, rows Hunter marked 'none found' get one more try on Prospeo (never on Hunter again), and
 Prospeo takes over for the rest of the run as soon as Hunter cannot continue (credits used up, rate limit, bad key):
-Enrich Person when there is a founder name, else Search Person + Enrich Person for the founder/CEO. Prospeo only
-suggests verified emails by default (PROSPEO_ONLY_VERIFIED=0 to allow others).
+Enrich Person when there is a founder name, else Search Person + Enrich Person for the founder/CEO. Prospeo's
+answer is used even when it is not verified (the sheet shows its status); PROSPEO_ONLY_VERIFIED=1 limits it to verified.
 
 It ONLY writes the 'Suggested email' and 'Email confidence' columns. It never fills 'Verified email' and never
 changes Status: you look at the suggestion, check it, copy it into 'Verified email' and set Status to Ready.
@@ -148,7 +148,7 @@ def hunter_credits_left(key):
 
 
 PROSPEO_URL = "https://api.prospeo.io"
-PROSPEO_ONLY_VERIFIED = (os.environ.get("PROSPEO_ONLY_VERIFIED") or "1") != "0"  # default: verified emails only
+PROSPEO_ONLY_VERIFIED = (os.environ.get("PROSPEO_ONLY_VERIFIED") or "0") == "1"  # default: any email Prospeo finds
 PROSPEO_DELAY = float(os.environ.get("PROSPEO_DELAY") or "1")  # seconds before each Prospeo request
 PROSPEO_RETRIES = 3  # extra tries after an HTTP 429 before giving up for this run
 _TWO_PART_TLDS = {"co", "com", "org", "net", "gov", "ac", "edu"}

@@ -299,3 +299,31 @@ def test_retry_rows_do_not_switch_the_rest_of_the_run_off_hunter(monkeypatch):
                lambda *a: ("pro@a.com", "VERIFIED"))
     assert hunter_calls == ["b.com"]
     assert [u[1]["Suggested email"] for u in ups] == ["pro@a.com", "h@b.com"]
+
+
+def _fresh_find_emails(monkeypatch, value):
+    import importlib.util
+    if value is None:
+        monkeypatch.delenv("PROSPEO_ONLY_VERIFIED", raising=False)
+    else:
+        monkeypatch.setenv("PROSPEO_ONLY_VERIFIED", value)
+    spec = importlib.util.spec_from_file_location(
+        "find_emails_copy", os.path.join(os.path.dirname(os.path.dirname(__file__)), "find_emails.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.PROSPEO_ONLY_VERIFIED
+
+
+def test_prospeo_accepts_unverified_emails_unless_told_otherwise(monkeypatch):
+    assert _fresh_find_emails(monkeypatch, None) is False
+    assert _fresh_find_emails(monkeypatch, "") is False
+    assert _fresh_find_emails(monkeypatch, "0") is False
+    assert _fresh_find_emails(monkeypatch, "1") is True
+
+
+def test_unverified_prospeo_email_is_suggested_with_its_status(monkeypatch):
+    monkeypatch.setattr(find_emails, "PROSPEO_ONLY_VERIFIED", False)
+    post = FakePost(ok_email("jo@a.com", "UNVERIFIED"))
+    monkeypatch.setattr(find_emails.requests, "post", post)
+    assert find_emails.prospeo_find("Jo", "Smith", "a.com", "k") == ("jo@a.com", "UNVERIFIED")
+    assert post.calls[0][2]["only_verified_email"] is False

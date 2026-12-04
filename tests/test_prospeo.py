@@ -22,7 +22,8 @@ def hunter_out(*a):
     raise RuntimeError("Hunter usage limit reached (credits used up)")
 
 
-def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=False, hkey="h", pkey="p", pkey2=None):
+def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=False, hkey="h", pkey="p", pkey2=None,
+         other=None):
     q = FakeQueue(rows)
     for name, val in (("HUNTER_API_KEY", hkey), ("PROSPEO_API_KEY", pkey), ("PROSPEO_API_KEY_2", pkey2),
                       ("PROSPEO_API_KEY_3", None)):
@@ -38,6 +39,7 @@ def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=
     monkeypatch.setattr(find_emails, "hunter_domain_search", hunter_out)  # no-name rows: Hunter is out too
     monkeypatch.setattr(find_emails, "prospeo_find", prospeo or never)
     monkeypatch.setattr(find_emails, "prospeo_find_by_domain", prospeo_domain or never)
+    monkeypatch.setattr(find_emails, "prospeo_find_other_contact", other or (lambda d, k, s="": ""))
     monkeypatch.setattr(find_emails, "hunter_credits_left", lambda k: 7)
     monkeypatch.setattr(find_emails, "prospeo_credits_left", lambda k: 99)
     monkeypatch.setattr(find_emails, "DRY", dry)
@@ -78,7 +80,7 @@ def test_without_prospeo_key_hunter_running_out_still_stops(monkeypatch, capsys)
 
 def test_prospeo_no_match_writes_none_found_so_row_is_not_repeated(monkeypatch):
     ups = _run(monkeypatch, [lead()], hunter_out, lambda *a: "")
-    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo)"}
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"}
 
 
 def test_prospeo_out_of_credits_stops_cleanly(monkeypatch, capsys):
@@ -277,8 +279,30 @@ def test_hunter_none_found_rows_are_retried_on_prospeo_only(monkeypatch):
 
 
 def test_prospeo_none_found_rows_are_not_retried_again(monkeypatch):
-    rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo)"})]
+    rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"})]
     assert _run(monkeypatch, rows) == []                     # both fakes raise if called
+
+
+def test_founder_not_found_tries_other_contact_and_marks_it(monkeypatch):
+    seen = []
+
+    def other(d, k, skip=""):
+        seen.append((d, skip))
+        return "cto@a.com", "VERIFIED", "Sam Roe", "CTO"
+    ups = _run(monkeypatch, [lead()], hunter_out, lambda *a: "", other=other)
+    assert seen and seen[0][0] == "a.com" and seen[0][1]                 # founder's last name is skipped
+    assert ups[0][1]["Suggested email"] == "cto@a.com"
+    assert ups[0][1]["Email confidence"] == ("VERIFIED via Prospeo, OTHER CONTACT: Sam Roe (CTO), "
+                                             "ask to forward to founder (check before use)")
+
+
+def test_old_prospeo_no_match_rows_get_one_other_contact_try_only(monkeypatch):
+    rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo)"})]
+    ups = _run(monkeypatch, rows, other=lambda d, k, s="": ("pm@a.com", "VERIFIED", "Ann Lee", "Head of Product"))
+    assert ups[0][1]["Suggested email"] == "pm@a.com"                     # founder lookup (fake) is never called
+    rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo)"})]
+    ups = _run(monkeypatch, rows)
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"}
 
 
 def test_none_found_rows_stay_untouched_without_a_prospeo_key(monkeypatch):
@@ -289,7 +313,7 @@ def test_none_found_rows_stay_untouched_without_a_prospeo_key(monkeypatch):
 def test_retry_that_finds_nothing_marks_it_prospeo_so_it_is_not_repeated(monkeypatch):
     rows = [lead(**{"Suggested email": "none found", "Email confidence": "0"})]
     ups = _run(monkeypatch, rows, prospeo=lambda *a: "")
-    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo)"}
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"}
 
 
 def test_retry_rows_do_not_switch_the_rest_of_the_run_off_hunter(monkeypatch):
@@ -327,3 +351,19 @@ def test_unverified_prospeo_email_is_suggested_with_its_status(monkeypatch):
     monkeypatch.setattr(find_emails.requests, "post", post)
     assert find_emails.prospeo_find("Jo", "Smith", "a.com", "k") == ("jo@a.com", "UNVERIFIED")
     assert post.calls[0][2]["only_verified_email"] is False
+
+
+def test_other_contact_skips_founder_ranks_cto_first_and_reveals_at_most_two(monkeypatch):
+    search = search_resp(pp("f", "Founder & CEO", "Jo Smith"), pp("e", "Software Engineer", "Eve Ng"),
+                         pp("c", "CTO", "Cy Park"), pp("x", "Marketing Intern", "Ix Ray"))
+    post = FakePost(search, Resp(400, {"error": True, "error_code": "NO_MATCH"}), ok_email("eve@a.com"))
+    monkeypatch.setattr(find_emails.requests, "post", post)
+    got = find_emails.prospeo_find_other_contact("www.a.com", "k", skip_last="Smith")
+    assert got == ("eve@a.com", "VERIFIED", "Eve Ng", "Software Engineer")
+    assert [c[2]["data"]["person_id"] for c in post.calls[1:]] == ["c", "e"]   # CTO first, founder skipped
+    assert post.calls[0][2]["filters"]["company"]["websites"]["include"] == ["a.com"]
+
+
+def test_other_contact_none_when_nobody_found(monkeypatch):
+    monkeypatch.setattr(find_emails.requests, "post", FakePost(Resp(400, {"error": True, "error_code": "NO_RESULTS"})))
+    assert find_emails.prospeo_find_other_contact("a.com", "k") == ""

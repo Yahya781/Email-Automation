@@ -248,6 +248,54 @@ def prospeo_find_by_domain(domain, key):
     return hit[0], hit[1], name, (p.get("current_job_title") or "")
 
 
+# When the founder has no findable email, try someone else senior at the company and ask them to pass it on.
+OTHER_TITLES = ["Co-Founder", "Founder", "CTO", "Chief Technology Officer", "COO", "Chief Operating Officer",
+                "Head of", "VP", "Vice President", "Director", "Developer Relations", "DevRel", "Support",
+                "Customer Success", "Engineer", "Product"]
+_OTHER_ORDER = [r"co-?founder|founder", r"\bcto\b|chief technology", r"\bcoo\b|chief operating",
+                r"head of|\bvp\b|vice president|director", r"devrel|developer relations|support|customer success",
+                r"product", r"engineer"]
+
+
+def _other_rank(title):
+    t = (title or "").lower()
+    for i, pat in enumerate(_OTHER_ORDER):
+        if re.search(pat, t):
+            return i
+    return None
+
+
+def prospeo_find_other_contact(domain, key, skip_last=""):
+    """Find another senior person at the company (not the founder we already failed on) and reveal their email.
+    Returns (email, status, name, position) / "" / None on an error. Costs 1 credit for the search (when it has
+    results) and 1 for the reveal (when an email is found)."""
+    data = _prospeo_post("/search-person", {"page": 1, "filters": {
+        "company": {"websites": {"include": [root_domain(domain)]}},
+        "person_job_title": {"include": OTHER_TITLES, "match_mode": "CONTAINS"},
+        "max_person_per_company": 10}}, key)
+    if data.get("error"):
+        return "" if data.get("error_code") == "NO_RESULTS" else None
+    people = []
+    for item in data.get("results") or []:
+        p = (item or {}).get("person") or {}
+        name = p.get("full_name") or " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+        rank = _other_rank(p.get("current_job_title") or "")
+        if rank is None or not p.get("person_id") or not name:
+            continue
+        if skip_last and skip_last.lower() in name.lower():
+            continue  # that is the founder we already tried
+        people.append((rank, name, p))
+    for rank, name, p in sorted(people, key=lambda x: x[0])[:2]:  # reveal at most 2 people per company
+        got = _prospeo_post("/enrich-person", {"only_verified_email": PROSPEO_ONLY_VERIFIED,
+                                               "data": {"person_id": p["person_id"]}}, key)
+        if got.get("error") and got.get("error_code") != "NO_MATCH":
+            return None
+        hit = _prospeo_email(got)
+        if hit:
+            return hit[0], hit[1], name, (p.get("current_job_title") or "")
+    return ""
+
+
 def prospeo_credits_left(key):
     """remaining_credits from the free GET /account-information call, else None."""
     try:
@@ -277,8 +325,24 @@ def _hunter_result(r, name, domain, key):
     return email, f"{score} (check before use)", f", score {score}{note}"
 
 
-def _prospeo_result(r, name, domain, key):
-    """Same shape as _hunter_result. Prospeo has no numeric score, so the sheet gets its email status instead."""
+NO_MATCH_ALL = "no match (Prospeo, other contacts too)"
+
+
+def _other_contact_result(domain, key, skip_last=""):
+    hit = prospeo_find_other_contact(domain, key, skip_last)
+    if hit is None:
+        return None
+    if hit == "":
+        return "none", NO_MATCH_ALL, "Prospeo: no match, other contacts too"
+    conf = f"{hit[1]} via Prospeo, OTHER CONTACT: {hit[2]} ({hit[3]}), ask to forward to founder (check before use)"
+    return hit[0], conf, f", Prospeo {hit[1]}, other contact {hit[2]} ({hit[3]})"
+
+
+def _prospeo_result(r, name, domain, key, only_other=False):
+    """Same shape as _hunter_result. Prospeo has no numeric score, so the sheet gets its email status instead.
+    When the founder has no findable email, another senior person at the company is tried (marked OTHER CONTACT)."""
+    if only_other:  # founder was already tried on Prospeo in an earlier run
+        return _other_contact_result(domain, key, name[1] if name else "")
     if name:
         hit = prospeo_find(name[0], name[1], domain, key)
         note_extra = ""
@@ -288,7 +352,7 @@ def _prospeo_result(r, name, domain, key):
     if hit is None:
         return None
     if hit == "":
-        return "none", "no match (Prospeo)", "Prospeo: no match"
+        return _other_contact_result(domain, key, name[1] if name else "")
     return hit[0], f"{hit[1]} via Prospeo (check before use)", f", Prospeo {hit[1]}{note_extra}"
 
 
@@ -320,16 +384,23 @@ def main():
             continue
         suggestion = r.get("Suggested email", "").strip()
         # Hunter's 'none found' rows get one more try on Prospeo (never on Hunter again, so no Hunter credits spent)
-        retry = bool(pkey) and suggestion == "none found" and "prospeo" not in r.get("Email confidence", "").lower()
-        if suggestion and not retry:
+        conf_text = r.get("Email confidence", "").strip()
+        retry = bool(pkey) and suggestion == "none found" and "prospeo" not in conf_text.lower()
+        # Rows where Prospeo only tried the founder (before other contacts existed) get one other-contact try
+        other_only = bool(pkey) and suggestion == "none found" and conf_text == "no match (Prospeo)"
+        if suggestion and not (retry or other_only):
             continue
         name, domain = founder_name(r.get(FOUNDER_COL, "")), domain_of(r.get("Website", ""))
         if not domain:
             continue
         while True:
-            on_prospeo = use_prospeo or retry
+            on_prospeo = use_prospeo or retry or other_only
             try:
-                res = (_prospeo_result if on_prospeo else _hunter_result)(r, name, domain, pkey if on_prospeo else hkey)
+                if other_only:
+                    res = _prospeo_result(r, name, domain, pkey, only_other=True)
+                else:
+                    res = (_prospeo_result if on_prospeo else _hunter_result)(r, name, domain,
+                                                                              pkey if on_prospeo else hkey)
                 break
             except RuntimeError as e:
                 if not on_prospeo and pkey:  # Hunter ran out (or refused): retry this row on Prospeo

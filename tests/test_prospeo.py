@@ -22,11 +22,16 @@ def hunter_out(*a):
     raise RuntimeError("Hunter usage limit reached (credits used up)")
 
 
-def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=False, hkey="h", pkey="p", pkey2=None,
-         other=None):
+def prospeo_out(*a):
+    raise RuntimeError("Prospeo credits used up")
+
+
+def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, getprospect=None, getprospect_domain=None,
+         dry=False, hkey="h", pkey="p", pkey2=None, gkey=None, hunter_domain=hunter_out, other=None):
     q = FakeQueue(rows)
     for name, val in (("HUNTER_API_KEY", hkey), ("PROSPEO_API_KEY", pkey), ("PROSPEO_API_KEY_2", pkey2),
-                      ("PROSPEO_API_KEY_3", None)):
+                      ("PROSPEO_API_KEY_3", None), ("GETPROSPECT_API_KEY", gkey), ("GETPROSPECT_API_KEY_2", None),
+                      ("GETPROSPECT_API_KEY_3", None)):
         if val:
             monkeypatch.setenv(name, val)
         else:
@@ -36,18 +41,21 @@ def _run(monkeypatch, rows, hunter=None, prospeo=None, prospeo_domain=None, dry=
     monkeypatch.setattr(find_emails, "credentials", lambda: None)
     never = lambda *a: (_ for _ in ()).throw(AssertionError("must not be called"))
     monkeypatch.setattr(find_emails, "hunter_lookup", hunter or never)
-    monkeypatch.setattr(find_emails, "hunter_domain_search", hunter_out)  # no-name rows: Hunter is out too
+    monkeypatch.setattr(find_emails, "hunter_domain_search", hunter_domain)  # no-name rows: Hunter is out too
     monkeypatch.setattr(find_emails, "prospeo_find", prospeo or never)
     monkeypatch.setattr(find_emails, "prospeo_find_by_domain", prospeo_domain or never)
     monkeypatch.setattr(find_emails, "prospeo_find_other_contact", other or (lambda d, k, s="": ""))
+    monkeypatch.setattr(find_emails, "getprospect_find", getprospect or never)
+    monkeypatch.setattr(find_emails, "getprospect_find_by_domain", getprospect_domain or never)
     monkeypatch.setattr(find_emails, "hunter_credits_left", lambda k: 7)
     monkeypatch.setattr(find_emails, "prospeo_credits_left", lambda k: 99)
+    monkeypatch.setattr(find_emails, "getprospect_credits_left", lambda k: 12)
     monkeypatch.setattr(find_emails, "DRY", dry)
     find_emails.main()
     return q.updates
 
 
-def test_switches_to_prospeo_when_hunter_runs_out_and_retries_that_row(monkeypatch, capsys):
+def test_prospeo_takes_over_when_hunter_runs_out_and_answers_that_same_row(monkeypatch, capsys):
     hunter_calls, prospeo_calls = [], []
 
     def hunter(f, l, d, k):
@@ -58,18 +66,19 @@ def test_switches_to_prospeo_when_hunter_runs_out_and_retries_that_row(monkeypat
 
     def prospeo(f, l, d, k):
         prospeo_calls.append(d)
-        return "pro@b.com", "VERIFIED"
+        return "pro@" + d, "VERIFIED"
 
     rows = [lead(_row=2), lead(_row=3, Website="https://b.com"), lead(_row=4, Website="https://c.com")]
     ups = _run(monkeypatch, rows, hunter, prospeo)
     assert hunter_calls == ["a.com", "b.com"]            # Hunter is not tried again after it ran out
-    assert prospeo_calls == ["b.com", "c.com"]           # the row Hunter failed on is retried on Prospeo
-    assert [(u[0], u[1]["Suggested email"]) for u in ups] == [(2, "jo@a.com"), (3, "pro@b.com"), (4, "pro@b.com")]
+    assert prospeo_calls == ["b.com", "c.com"]           # the row Hunter failed on goes straight to Prospeo
+    assert [(u[0], u[1]["Suggested email"]) for u in ups] == [(2, "jo@a.com"), (3, "pro@b.com"), (4, "pro@c.com")]
     assert ups[1][1]["Email confidence"] == "VERIFIED via Prospeo (check before use)"
     assert all(set(u[1]) == {"Suggested email", "Email confidence"} for u in ups)  # never Verified email / Status
     out = capsys.readouterr().out
-    assert "switching to Prospeo" in out
-    assert "rows checked 3, suggested 3, none found 0, failed 0, credits left 7, via Prospeo 2, Prospeo credits left (key 1: 99)" in out
+    assert "Hunter stopped" in out and "continuing with Prospeo" in out
+    assert ("rows checked 3, suggested 3 of target 20, none found 0, failed 0; found via Hunter 1, Prospeo 2; "
+            "credits left: Hunter 7, Prospeo 99") in out
 
 
 def test_without_prospeo_key_hunter_running_out_still_stops(monkeypatch, capsys):
@@ -84,9 +93,7 @@ def test_prospeo_no_match_writes_none_found_so_row_is_not_repeated(monkeypatch):
 
 
 def test_prospeo_out_of_credits_stops_cleanly(monkeypatch, capsys):
-    def boom(*a):
-        raise RuntimeError("Prospeo credits used up")
-    ups = _run(monkeypatch, [lead(_row=2), lead(_row=3)], hunter_out, boom)
+    ups = _run(monkeypatch, [lead(_row=2), lead(_row=3)], hunter_out, prospeo_out)
     assert ups == []
     out = capsys.readouterr().out
     assert "stopping: Prospeo credits used up" in out and "Stopped early: Prospeo credits used up" in out
@@ -107,13 +114,11 @@ def test_second_prospeo_key_takes_over_and_retries_the_same_row(monkeypatch, cap
     assert [u[1]["Suggested email"] for u in ups] == ["pro@a.com", "pro@b.com"]
     out = capsys.readouterr().out
     assert "switching to Prospeo key 2" in out and "Stopped early" not in out
-    assert "Prospeo credits left (key 1: 99, key 2: 99)" in out
+    assert "Prospeo keys (99, 99)" in out
 
 
 def test_all_prospeo_keys_out_stops_cleanly(monkeypatch, capsys):
-    def boom(*a):
-        raise RuntimeError("Prospeo credits used up")
-    assert _run(monkeypatch, [lead()], hunter_out, boom, pkey="p1", pkey2="p2") == []
+    assert _run(monkeypatch, [lead()], hunter_out, prospeo_out, pkey="p1", pkey2="p2") == []
     assert "Stopped early: Prospeo credits used up" in capsys.readouterr().out
 
 
@@ -131,12 +136,13 @@ def test_no_name_rows_use_prospeo_domain_lookup(monkeypatch):
     assert ups[0][1] == {"Suggested email": "al@a.com", "Email confidence": "VERIFIED via Prospeo (check before use)"}
 
 
-def test_limit_is_shared_and_dry_run_writes_nothing(monkeypatch):
-    monkeypatch.setattr(find_emails, "LIMIT", 2)
+def test_target_stops_the_run_and_dry_run_writes_nothing(monkeypatch, capsys):
+    monkeypatch.setattr(find_emails, "TARGET", 2)
     calls = []
     rows = [lead(_row=i) for i in range(2, 7)]
     ups = _run(monkeypatch, rows, hunter_out, lambda *a: calls.append(a) or ("x@a.com", "VERIFIED"), dry=True)
     assert len(calls) == 2 and ups == []
+    assert "Ended: target of 2 emails reached" in capsys.readouterr().out
 
 
 # ---- the HTTP layer, with a fake requests module (no network) ----
@@ -279,8 +285,9 @@ def test_hunter_none_found_rows_are_retried_on_prospeo_only(monkeypatch):
 
 
 def test_prospeo_none_found_rows_are_not_retried_again(monkeypatch):
-    rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"})]
-    assert _run(monkeypatch, rows) == []                     # both fakes raise if called
+    for text in ("Prospeo no match", "no match (Prospeo, other contacts too)"):
+        rows = [lead(**{"Suggested email": "none found", "Email confidence": text})]
+        assert _run(monkeypatch, rows, hkey=None) == []      # Prospeo already answered; nobody else is configured
 
 
 def test_founder_not_found_tries_other_contact_and_marks_it(monkeypatch):
@@ -299,7 +306,7 @@ def test_founder_not_found_tries_other_contact_and_marks_it(monkeypatch):
 def test_old_prospeo_no_match_rows_get_one_other_contact_try_only(monkeypatch):
     rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo)"})]
     ups = _run(monkeypatch, rows, other=lambda d, k, s="": ("pm@a.com", "VERIFIED", "Ann Lee", "Head of Product"))
-    assert ups[0][1]["Suggested email"] == "pm@a.com"                     # founder lookup (fake) is never called
+    assert ups[0][1]["Suggested email"] == "pm@a.com"                     # founder lookup and Hunter are never called
     rows = [lead(**{"Suggested email": "none found", "Email confidence": "no match (Prospeo)"})]
     ups = _run(monkeypatch, rows)
     assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"}
@@ -313,7 +320,7 @@ def test_none_found_rows_stay_untouched_without_a_prospeo_key(monkeypatch):
 def test_retry_that_finds_nothing_marks_it_prospeo_so_it_is_not_repeated(monkeypatch):
     rows = [lead(**{"Suggested email": "none found", "Email confidence": "0"})]
     ups = _run(monkeypatch, rows, prospeo=lambda *a: "")
-    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "no match (Prospeo, other contacts too)"}
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "Hunter 0; no match (Prospeo, other contacts too)"}
 
 
 def test_retry_rows_do_not_switch_the_rest_of_the_run_off_hunter(monkeypatch):

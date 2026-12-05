@@ -45,6 +45,9 @@ def _no_domain_search(*a):
 def _run(monkeypatch, rows, lookup, domain_search=_no_domain_search):
     q = FakeQueue(rows)
     monkeypatch.setenv("HUNTER_API_KEY", "k")
+    for other in ("PROSPEO_API_KEY", "PROSPEO_API_KEY_2", "PROSPEO_API_KEY_3", "GETPROSPECT_API_KEY",
+                  "GETPROSPECT_API_KEY_2", "GETPROSPECT_API_KEY_3"):
+        monkeypatch.delenv(other, raising=False)
     monkeypatch.setenv("SHEET_ID", "s")
     monkeypatch.setattr(find_emails, "Queue", lambda *a, **k: q)
     monkeypatch.setattr(find_emails, "credentials", lambda: None)
@@ -84,13 +87,13 @@ def test_skips_rows_that_already_have_email_or_wrong_status(monkeypatch):
     assert not calls and not ups
 
 
-def test_limit_and_credit_exhaustion(monkeypatch):
-    monkeypatch.setattr(find_emails, "LIMIT", 1)
+def test_target_and_credit_exhaustion(monkeypatch):
+    monkeypatch.setattr(find_emails, "TARGET", 1)
     rows = [lead(_row=2), lead(_row=3)]
     ups = _run(monkeypatch, rows, lambda *a: ("a@a.com", 90))
-    assert len(ups) == 1
+    assert len(ups) == 1                                     # stops as soon as the target number of emails is found
 
-    monkeypatch.setattr(find_emails, "LIMIT", 10)
+    monkeypatch.setattr(find_emails, "TARGET", 20)
 
     def boom(*a):
         raise RuntimeError("out of credits")
@@ -143,13 +146,14 @@ def test_domain_search_no_match_marks_none_found_with_best_score(monkeypatch):
     ds = lambda d, k: [person("info@a.com", "CEO", 99), person("dev@a.com", "Engineer", 95),
                        person("f@a.com", "Founder", 55)]
     ups = _run(monkeypatch, [nofounder()], lambda *a: (None, 0), ds)
-    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "55"}
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "Hunter 55"}
     ups = _run(monkeypatch, [nofounder()], lambda *a: (None, 0), lambda d, k: [])
-    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "0"}
+    assert ups[0][1] == {"Suggested email": "none found", "Email confidence": "Hunter 0"}
 
 
 def test_none_found_rows_are_not_looked_up_again(monkeypatch):
-    rows = [nofounder(**{"Suggested email": "none found"}), lead(**{"Suggested email": "none found"})]
+    rows = [nofounder(**{"Suggested email": "none found", "Email confidence": "Hunter 0"}),
+            lead(**{"Suggested email": "none found", "Email confidence": "0"})]  # new and old wording
     assert _run(monkeypatch, rows, lambda *a: ("x@a.com", 90)) == []  # default fakes raise if called
 
 
@@ -163,7 +167,8 @@ def test_summary_line(monkeypatch, capsys):
     ds = iter([[person("al@a.com", "CEO")], None])
     _run(monkeypatch, rows, lambda *a: next(results), lambda d, k: next(ds))
     out = capsys.readouterr().out
-    assert "Summary: rows checked 4, suggested 2, none found 1, failed 1, credits left 42" in out
+    assert ("Summary: rows checked 4, suggested 2 of target 20, none found 1, failed 1; found via Hunter 2; "
+            "credits left: Hunter 42") in out
 
 
 def test_summary_reports_stop_and_unknown_credits(monkeypatch, capsys):
@@ -179,7 +184,8 @@ def test_summary_reports_stop_and_unknown_credits(monkeypatch, capsys):
     monkeypatch.setattr(find_emails, "DRY", False)
     find_emails.main()
     out = capsys.readouterr().out
-    assert "credits left unknown" in out and "Stopped early: Hunter usage limit reached" in out and q.updates == []
+    assert "credits left: Hunter unknown" in out and "Stopped early: Hunter usage limit reached" in out
+    assert q.updates == []
 
 
 class _Resp:
@@ -208,8 +214,8 @@ def test_domain_search_not_used_when_founder_name_exists(monkeypatch):
     assert set(ups[0][1]) == {"Suggested email", "Email confidence"}
 
 
-def test_limit_counts_both_lookup_types_together(monkeypatch):
-    monkeypatch.setattr(find_emails, "LIMIT", 2)
+def test_target_counts_emails_found_by_both_lookup_types(monkeypatch):
+    monkeypatch.setattr(find_emails, "TARGET", 2)
     calls = []
     ds = lambda d, k: calls.append("ds") or [person("al@a.com", "CEO")]
     lk = lambda *a: calls.append("lk") or ("jo@a.com", 90)

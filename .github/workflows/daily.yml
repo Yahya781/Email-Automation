@@ -13,7 +13,7 @@ jobs:
   run:
     runs-on: ubuntu-latest
     environment: refresh_token.txt   # the GitHub Environment that holds the 5 secrets
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,7 +23,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python find_emails.py
         env:
-          EMAIL_LOOKUP_LIMIT: "20"
+          EMAIL_TARGET: "20"   # keep looking until 20 emails are found (or the sheet / the APIs run out)
           DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
           GOOGLE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
@@ -33,3 +33,6 @@ jobs:
           PROSPEO_API_KEY: ${{ secrets.PROSPEO_API_KEY }}   # optional: used once Hunter credits run out
           PROSPEO_API_KEY_2: ${{ secrets.PROSPEO_API_KEY_2 }}   # optional: used once the first Prospeo key runs out
           PROSPEO_API_KEY_3: ${{ secrets.PROSPEO_API_KEY_3 }}   # optional
+          GETPROSPECT_API_KEY: ${{ secrets.GETPROSPECT_API_KEY }}   # optional: third source, after Hunter and Prospeo
+          GETPROSPECT_API_KEY_2: ${{ secrets.GETPROSPECT_API_KEY_2 }}   # optional
+          GETPROSPECT_API_KEY_3: ${{ secrets.GETPROSPECT_API_KEY_3 }}   # optional

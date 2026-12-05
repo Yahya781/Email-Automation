@@ -1,11 +1,14 @@
 """Suggests an email address for leads that have a website but no email yet.
-Uses the Hunter.io Email Finder API when there is a founder name, and falls back to Hunter Domain Search (pick the
-founder/CEO from the domain's known people) when there is not. Free plan has a small monthly credit allowance.
 
-If PROSPEO_API_KEY is set, rows Hunter marked 'none found' get one more try on Prospeo (never on Hunter again), and
-Prospeo takes over for the rest of the run as soon as Hunter cannot continue (credits used up, rate limit, bad key):
-Enrich Person when there is a founder name, else Search Person + Enrich Person for the founder/CEO. Prospeo's
-answer is used even when it is not verified (the sheet shows its status); PROSPEO_ONLY_VERIFIED=1 limits it to verified.
+Goal per run: find EMAIL_TARGET emails (default 20), working down the sheet. Each row is tried with up to three
+sources in turn, the next one only if the one before found nothing:
+  1. Hunter     Email Finder when there is a founder name, else Domain Search for the founder/CEO.
+  2. Prospeo    PROSPEO_API_KEY (+ _2, _3): Enrich Person with a name, else Search Person + Enrich for the founder/CEO.
+  3. GetProspect  GETPROSPECT_API_KEY (+ _2, _3): Email Finder with a name, else People Search + Enrich for the founder/CEO.
+A source whose credits, daily limit or key give out is skipped for the rest of the run (a second key takes over
+first). If all of them together cannot reach the target, that is fine: the run ends when the rows are used up.
+Prospeo's and GetProspect's answers are used even when not verified (the sheet shows the status);
+PROSPEO_ONLY_VERIFIED=1 limits Prospeo to verified.
 
 It ONLY writes the 'Suggested email' and 'Email confidence' columns. It never fills 'Verified email' and never
 changes Status: you look at the suggestion, check it, copy it into 'Verified email' and set Status to Ready.
@@ -20,7 +23,9 @@ import requests
 from google_io import Queue, credentials
 
 DRY = os.environ.get("DRY_RUN") == "1"
-LIMIT = int(os.environ.get("EMAIL_LOOKUP_LIMIT", "10"))  # lookups per run, protects your free credits
+TARGET = int(os.environ.get("EMAIL_TARGET") or "20")  # keep looking until this many emails are found in a run
+MAX_ROWS = int(os.environ.get("EMAIL_MAX_ROWS") or "100")  # safety cap on rows looked up per run
+MAX_MINUTES = float(os.environ.get("EMAIL_MAX_MINUTES") or "30")  # stop starting new rows after this long
 MIN_SCORE = int(os.environ.get("EMAIL_MIN_SCORE", "70"))
 FOUNDER_COL = "Founder / decision maker (check on LinkedIn)"
 log = lambda *a: print(*a, flush=True)
@@ -70,7 +75,7 @@ def hunter_lookup(first, last, domain, key):
 
 def hunter_domain_search(domain, key):
     """Returns the list of email entries Hunter knows for the domain ([] if none), or None on an unexpected error.
-    Costs credits (about one per 10 addresses returned), so callers count it against EMAIL_LOOKUP_LIMIT."""
+    Costs credits (about one per 10 addresses returned), so it is only asked for rows that need it."""
     r = requests.get("https://api.hunter.io/v2/domain-search",
                      params={"domain": domain, "limit": 10, "api_key": key}, timeout=30)
     _check_limits(r)
@@ -308,8 +313,124 @@ def prospeo_credits_left(key):
         return None
 
 
+GETPROSPECT_URL = "https://api.getprospect.com"
+GETPROSPECT_DELAY = float(os.environ.get("GETPROSPECT_DELAY") or "0.5")  # seconds before each GetProspect request
+GETPROSPECT_RETRIES = 3  # extra tries after an HTTP 429 before giving up on this key
+GETPROSPECT_TIMEOUT = 100  # their docs: client timeout of at least 95 seconds for email lookups
+
+
+def _gp_errors(data):
+    return [e for e in (data.get("errors") or []) if isinstance(e, dict)]
+
+
+def _gp_call(method, path, key, body=None):
+    """One GetProspect request. Returns (http_status, parsed JSON dict). Raises RuntimeError when this key should stop
+    being used (bad key, credits used up, rate or monthly limit). The key only travels in the x-api-key header."""
+    headers = {"x-api-key": key, "Content-Type": "application/json"}
+    for attempt in range(GETPROSPECT_RETRIES + 1):
+        time.sleep(GETPROSPECT_DELAY)
+        if method == "GET":
+            r = requests.get(GETPROSPECT_URL + path, headers=headers, timeout=GETPROSPECT_TIMEOUT)
+        else:
+            r = requests.post(GETPROSPECT_URL + path, headers=headers, json=body, timeout=GETPROSPECT_TIMEOUT)
+        try:
+            data = r.json() or {}
+        except ValueError:
+            data = {}
+        if r.status_code == 401:
+            raise RuntimeError("GetProspect rejected the API key")
+        if r.status_code == 402:
+            raise RuntimeError("GetProspect credits used up")
+        if r.status_code != 429:
+            return r.status_code, data
+        codes = [str((e.get("payload") or {}).get("code")) for e in _gp_errors(data)]
+        if "monthly_limit_reached" in codes:
+            raise RuntimeError("GetProspect monthly limit reached")
+        if attempt == GETPROSPECT_RETRIES:
+            raise RuntimeError("GetProspect rate limit reached")
+        retry_after = str((getattr(r, "headers", None) or {}).get("Retry-After", ""))
+        wait = min(int(retry_after), 30) if retry_after.isdigit() else 2 * (attempt + 1)
+        log(f"GetProspect rate limit, waiting {wait}s then retrying")
+        time.sleep(wait)
+
+
+def getprospect_find(first, last, domain, key):
+    """Email Finder. Returns (email, status) / "" for no match / None on an unexpected error.
+    1 email credit only when an email is found."""
+    status, data = _gp_call("POST", "/v2/email/find", key, {"data": {
+        "first_name": first, "last_name": last, "domain": root_domain(domain)}})
+    if status != 200:
+        return None
+    if data.get("success"):
+        d = data.get("data") or {}
+        addr = (d.get("email") or "").strip()
+        return (addr, str(d.get("status") or "valid")) if "@" in addr else ""
+    return "" if any(e.get("name") == "NOT_FOUND" for e in _gp_errors(data)) else None
+
+
+GETPROSPECT_TITLES = PROSPEO_TITLES
+
+
+def getprospect_find_by_domain(domain, key):
+    """Domain lookup: People Search for the founder/CEO at the domain (free), then reveal that one person's email
+    (1 credit if found). Returns (email, status, name, position) / "" / None on an unexpected error."""
+    status, data = _gp_call("POST", "/v2/people/search", key, {"filters": {
+        "person_job_title": {"include": GETPROSPECT_TITLES, "match_mode": "CONTAINS"},
+        "company": {"domain": {"include": [root_domain(domain)], "match_mode": "PRIMARY"}}}, "enrich_email": False})
+    if status != 200:
+        return None
+    best = None
+    for p in data.get("data") or []:
+        pos = (p or {}).get("primary_position") or {}
+        rank = _role_rank(pos.get("job_title") or "")
+        if rank is None or not p.get("id") or not (p.get("full_name") or p.get("first_name")):
+            continue
+        if best is None or rank < best[0]:
+            best = (rank, p)
+    if best is None:
+        return ""
+    p = best[1]
+    name = p.get("full_name") or " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+    title = (p.get("primary_position") or {}).get("job_title") or ""
+    addr = ((p.get("email") or {}).get("address") or "").strip()
+    if "@" in addr:  # already revealed in this workspace: free
+        return addr, str((p.get("email") or {}).get("status") or "valid"), name, title
+    em = {}
+    for attempt in range(3):  # a slow first lookup answers 'searching' with a retry_after; asking again is not charged
+        status, got = _gp_call("POST", "/v2/people/enrich", key, {"data": {"id": p["id"]}, "enrich_email": True,
+                                                                  "enrich_phone": False})
+        if status != 200:
+            return None
+        if not got.get("success"):
+            return "" if any(e.get("name") == "NOT_FOUND" for e in _gp_errors(got)) else None
+        em = (got.get("data") or {}).get("email") or {}
+        if str(em.get("status")) != "searching":
+            break
+        wait = em.get("retry_after")
+        time.sleep(min(int(wait), 60) if str(wait).isdigit() else 5)
+    addr = (em.get("address") or "").strip()
+    if "@" in addr:
+        return addr, str(em.get("status") or "valid"), name, title
+    return None if str(em.get("status")) == "searching" else ""
+
+
+def getprospect_credits_left(key):
+    """Email-search credits left from the free GET /v2/credits call, else None."""
+    try:
+        r = requests.get(GETPROSPECT_URL + "/v2/credits", headers={"x-api-key": key}, timeout=30)
+        if r.status_code != 200:
+            return None
+        v = (((r.json() or {}).get("data") or {}).get("email_search") or {}).get("available")
+        return None if v is None else int(v)
+    except (requests.RequestException, ValueError, TypeError):
+        return None
+
+
+# ---- one lookup per provider, same result shape ----
+# ('email', 'confidence text for the sheet', 'log note') | ('none', 'piece for the none-found note', 'log text')
+# | None when the lookup failed and nothing should be written.
+
 def _hunter_result(r, name, domain, key):
-    """('email', 'confidence text', 'note') | ('none', 'score', '') | None when the lookup failed (nothing written)."""
     if name:  # a founder name exists: Email Finder
         email, score = hunter_lookup(name[0], name[1], domain, key)
         note = ""
@@ -321,7 +442,7 @@ def _hunter_result(r, name, domain, key):
         email, score = (hit[0], hit[1]) if hit else (None, best_score(emails))
         note = f", {hit[3]}" if hit else ""
     if not email or score < MIN_SCORE:
-        return "none", str(score), f"score {score}"
+        return "none", f"Hunter {score}", f"Hunter score {score}"
     return email, f"{score} (check before use)", f", score {score}{note}"
 
 
@@ -333,15 +454,15 @@ def _other_contact_result(domain, key, skip_last=""):
     if hit is None:
         return None
     if hit == "":
-        return "none", NO_MATCH_ALL, "Prospeo: no match, other contacts too"
+        return "none", NO_MATCH_ALL, "Prospeo no match, other contacts too"
     conf = f"{hit[1]} via Prospeo, OTHER CONTACT: {hit[2]} ({hit[3]}), ask to forward to founder (check before use)"
     return hit[0], conf, f", Prospeo {hit[1]}, other contact {hit[2]} ({hit[3]})"
 
 
-def _prospeo_result(r, name, domain, key, only_other=False):
-    """Same shape as _hunter_result. Prospeo has no numeric score, so the sheet gets its email status instead.
-    When the founder has no findable email, another senior person at the company is tried (marked OTHER CONTACT)."""
-    if only_other:  # founder was already tried on Prospeo in an earlier run
+def _prospeo_result(r, name, domain, key):
+    """Prospeo has no numeric score, so the sheet gets its email status instead. When the founder has no findable
+    email, another senior person at the company is tried (marked OTHER CONTACT)."""
+    if r.get("_other_only"):  # an older run already tried the founder on Prospeo: only the other-contact try is left
         return _other_contact_result(domain, key, name[1] if name else "")
     if name:
         hit = prospeo_find(name[0], name[1], domain, key)
@@ -356,89 +477,163 @@ def _prospeo_result(r, name, domain, key, only_other=False):
     return hit[0], f"{hit[1]} via Prospeo (check before use)", f", Prospeo {hit[1]}{note_extra}"
 
 
+def _getprospect_result(r, name, domain, key):
+    if name:
+        hit = getprospect_find(name[0], name[1], domain, key)
+        note_extra = ""
+    else:
+        hit = getprospect_find_by_domain(domain, key)
+        note_extra = f", {hit[3]}" if hit else ""
+    if hit is None:
+        return None
+    if hit == "":
+        return "none", "GetProspect no match", "GetProspect no match"
+    return hit[0], f"{hit[1]} via GetProspect (check before use)", f", GetProspect {hit[1]}{note_extra}"
+
+
+class Provider:
+    """One email source with one or more API keys. When a key stops (credits used up, rate or daily limit, bad key) the
+    next key takes over; when the last key stops the provider is dead for the rest of the run."""
+
+    def __init__(self, name, keys, run, credits):
+        self.name, self.keys, self.run, self.credits = name, keys, run, credits
+        self.i, self.dead = 0, False
+
+    def lookup(self, r, name, domain):
+        while True:
+            try:
+                return self.run(r, name, domain, self.keys[self.i])
+            except RuntimeError as e:
+                if self.i + 1 < len(self.keys):
+                    self.i += 1
+                    log(f"{self.name} key {self.i} stopped ({e}); switching to {self.name} key {self.i + 1}")
+                    continue
+                self.dead = True
+                raise
+
+
+def _tried(conf: str) -> set:
+    """Which providers already answered 'none' for a 'none found' row, read from its 'Email confidence' text. A bare
+    number is the old Hunter-only format."""
+    c = (conf or "").strip().lower()
+    tried = set()
+    if "hunter" in c or re.fullmatch(r"\d+", c):
+        tried.add("Hunter")
+    if "prospeo" in c:
+        tried.add("Prospeo")
+    if "getprospect" in c:
+        tried.add("GetProspect")
+    return tried
+
+
 def main():
-    hkey = os.environ.get("HUNTER_API_KEY")
-    # Several Prospeo keys allowed: PROSPEO_API_KEY, PROSPEO_API_KEY_2, PROSPEO_API_KEY_3. When one stops (credits
-    # used up, daily limit, bad key), the run moves to the next key and retries the same row.
-    pkeys = [k.strip() for k in (os.environ.get(n) for n in ("PROSPEO_API_KEY", "PROSPEO_API_KEY_2", "PROSPEO_API_KEY_3"))
-             if k and k.strip()]
-    pi = 0
-    pkey = pkeys[0] if pkeys else None
-    if not hkey and not pkey:
-        log("Neither HUNTER_API_KEY nor PROSPEO_API_KEY is set, nothing to do")
+    def keys(*names):
+        return [v.strip() for v in (os.environ.get(n) for n in names) if v and v.strip()]
+
+    providers = [p for p in (
+        Provider("Hunter", keys("HUNTER_API_KEY"), _hunter_result, hunter_credits_left),
+        Provider("Prospeo", keys("PROSPEO_API_KEY", "PROSPEO_API_KEY_2", "PROSPEO_API_KEY_3"),
+                 _prospeo_result, prospeo_credits_left),
+        Provider("GetProspect", keys("GETPROSPECT_API_KEY", "GETPROSPECT_API_KEY_2", "GETPROSPECT_API_KEY_3"),
+                 _getprospect_result, getprospect_credits_left)) if p.keys]
+    if not providers:
+        log("No API key is set (HUNTER_API_KEY, PROSPEO_API_KEY or GETPROSPECT_API_KEY), nothing to do")
         return
     q = Queue(credentials(), os.environ["SHEET_ID"], os.environ.get("QUEUE_TAB", "Outreach Queue"))
     rows = q.load()
-    use_prospeo = not hkey  # Hunter first; Prospeo takes over for the rest of the run once Hunter cannot continue
-    checked = suggested = none_found = failed = via_prospeo = 0  # checked = lookups made, against EMAIL_LOOKUP_LIMIT
-    stopped = None
+    started = time.monotonic()
+    checked = suggested = none_found = failed = 0  # checked = rows we asked at least one provider about
+    found_by = {p.name: 0 for p in providers}
+    stopped = ended = None
 
     def save(r, email, conf):
         if not DRY:
             q.update(r["_row"], **{"Suggested email": email, "Email confidence": conf})
 
     for r in rows:
-        if checked >= LIMIT or stopped:
+        if suggested >= TARGET:
+            ended = f"target of {TARGET} emails reached"
+            break
+        if checked >= MAX_ROWS:
+            ended = f"row limit of {MAX_ROWS} reached"
+            break
+        if time.monotonic() - started > MAX_MINUTES * 60:
+            ended = f"time budget of {MAX_MINUTES:g} minutes used"
+            break
+        if stopped:
             break
         if r.get("Status") not in STATUSES or r.get("Verified email", "").strip():
             continue
-        suggestion = r.get("Suggested email", "").strip()
-        # Hunter's 'none found' rows get one more try on Prospeo (never on Hunter again, so no Hunter credits spent)
-        conf_text = r.get("Email confidence", "").strip()
-        retry = bool(pkey) and suggestion == "none found" and "prospeo" not in conf_text.lower()
-        # Rows where Prospeo only tried the founder (before other contacts existed) get one other-contact try
-        other_only = bool(pkey) and suggestion == "none found" and conf_text == "no match (Prospeo)"
-        if suggestion and not (retry or other_only):
+        suggestion, conf = r.get("Suggested email", "").strip(), r.get("Email confidence", "").strip()
+        if suggestion and suggestion != "none found":
+            continue
+        # A 'none found' row is asked again only by providers that have not answered it yet
+        tried = _tried(conf) if suggestion == "none found" else set()
+        # Rows an older run marked exactly "no match (Prospeo)" (founder only) get the one other-contact try, Prospeo only
+        other_only = suggestion == "none found" and conf == "no match (Prospeo)"
+        if other_only:
+            tried.discard("Prospeo")
+        live = [p for p in providers if not p.dead and p.name not in tried]
+        if other_only:
+            live = [p for p in live if p.name == "Prospeo"]
+            r["_other_only"] = True
+        if not live:
             continue
         name, domain = founder_name(r.get(FOUNDER_COL, "")), domain_of(r.get("Website", ""))
         if not domain:
             continue
-        while True:
-            on_prospeo = use_prospeo or retry or other_only
+        hit, nones, none_logs, fails = None, [], [], 0
+        for p in live:  # Hunter, then Prospeo, then GetProspect: the next one only if the one before found nothing
             try:
-                if other_only:
-                    res = _prospeo_result(r, name, domain, pkey, only_other=True)
-                else:
-                    res = (_prospeo_result if on_prospeo else _hunter_result)(r, name, domain,
-                                                                              pkey if on_prospeo else hkey)
-                break
+                res = p.lookup(r, name, domain)
             except RuntimeError as e:
-                if not on_prospeo and pkey:  # Hunter ran out (or refused): retry this row on Prospeo
-                    use_prospeo = True
-                    log(f"Hunter stopped ({e}); switching to Prospeo for the rest of this run")
-                    continue
-                if on_prospeo and pi + 1 < len(pkeys):  # this Prospeo key ran out: next key, same row
-                    pi += 1
-                    pkey = pkeys[pi]
-                    log(f"Prospeo key {pi} stopped ({e}); switching to Prospeo key {pi + 1}")
-                    continue
-                stopped = str(e)
-                log("stopping:", e)
-                res = False
+                rest = [x.name for x in providers if not x.dead]
+                if rest:
+                    log(f"{p.name} stopped ({e}); continuing with {', '.join(rest)}")
+                else:
+                    stopped = str(e)
+                    log("stopping:", e)
+                continue
+            if res is None:
+                fails += 1
+            elif res[0] == "none":
+                nones.append(res[1])
+                none_logs.append(res[2])
+            else:
+                hit = (p, res)
                 break
-        if res is False:
-            break
+        if hit is None and not nones and not fails:
+            continue  # every provider that could have answered is out: nothing asked, nothing written
         checked += 1
-        via_prospeo += on_prospeo
-        if res is None:
-            failed += 1
-            log(f"[{r['Company']}] lookup failed, skipped")
-        elif res[0] == "none":
-            none_found += 1
-            log(f"[{r['Company']}] no confident match ({res[2]})")
-            save(r, "none found", res[1])
-        else:
+        if hit:
+            p, res = hit
             suggested += 1
+            found_by[p.name] += 1
             log(f"[{r['Company']}] suggested {res[0]} ({res[2].lstrip(', ')})")
             save(r, res[0], res[1])
+        elif nones:
+            none_found += 1
+            log(f"[{r['Company']}] no confident match ({'; '.join(none_logs)})")
+            prior = conf if suggestion == "none found" and not other_only else ""
+            prior = f"Hunter {prior}" if prior.isdigit() else prior  # keep the old Hunter-only score readable
+            save(r, "none found", "; ".join(x for x in [prior] + nones if x))
+        else:
+            failed += 1
+            log(f"[{r['Company']}] lookup failed, skipped")
 
-    left = hunter_credits_left(hkey) if hkey else None
-    summary = (f"Summary{' (dry run, nothing written)' if DRY else ''}: rows checked {checked}, suggested {suggested}, "
-               f"none found {none_found}, failed {failed}, credits left {'unknown' if left is None else left}")
-    if pkeys:
-        lefts = [prospeo_credits_left(k) for k in pkeys]
-        shown = ", ".join(f"key {i + 1}: {'unknown' if v is None else v}" for i, v in enumerate(lefts))
-        summary += f", via Prospeo {via_prospeo}, Prospeo credits left ({shown})"
+    def left(p):
+        vals = [p.credits(k) for k in p.keys]
+        shown = ", ".join("unknown" if v is None else str(v) for v in vals)
+        return f"{p.name} {shown}" if len(vals) == 1 else f"{p.name} keys ({shown})"
+
+    summary = (f"Summary{' (dry run, nothing written)' if DRY else ''}: rows checked {checked}, "
+               f"suggested {suggested} of target {TARGET}, none found {none_found}, failed {failed}; found via "
+               + ", ".join(f"{n} {c}" for n, c in found_by.items())
+               + "; credits left: " + ", ".join(left(p) for p in providers))
+    if ended:
+        summary += f". Ended: {ended}"
+    elif suggested < TARGET:
+        summary += ". Ended: no more rows to look up (target not reached, that is fine)"
     log(summary + (f". Stopped early: {stopped}" if stopped else ""))
 
 

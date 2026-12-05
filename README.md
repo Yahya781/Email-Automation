@@ -1,11 +1,11 @@
 # Outreach bot (leads and emails only, never sends)
 
 **Current flow.** You add companies to the `Outreach Queue` sheet by hand (Company, Website, optional founder name, Status `Needs email` or `Needs review`). Every morning the GitHub workflow `daily-email-finder` runs `find_emails.py` only, with no LLM key:
-- Rows with a Website, no Verified email and no Suggested email get one Hunter lookup: Email Finder if the founder column has a name, otherwise Domain Search for a founder/CEO.
-- It writes only `Suggested email` and `Email confidence` (`none found` plus the score when nothing clears `EMAIL_MIN_SCORE`, default 70, so the row is not looked up again). It never writes Verified email or Status.
-- At most `EMAIL_LOOKUP_LIMIT` lookups per run (default 10, both types combined). On HTTP 429, a rate limit or used-up credits it stops cleanly. `DRY_RUN=1` prints only.
-- **Prospeo fallback.** If `PROSPEO_API_KEY` is set, rows where Hunter wrote `none found` get one more try on Prospeo (Hunter is not asked again), and if Hunter runs out of credits (or refuses: rate limit, bad key), the rest of that run uses Prospeo: Enrich Person when there is a founder name, otherwise Search Person for a founder/CEO and then Enrich Person for that one person (about 2 credits). Prospeo has no numeric score, so `Email confidence` shows the email's status from Prospeo (for example `VERIFIED via Prospeo`; any email it finds is used even if not verified, and `PROSPEO_ONLY_VERIFIED=1` limits it to verified ones), and a miss writes `none found` / `no match (Prospeo)`. With no Hunter key at all it starts on Prospeo. Prospeo stopping (credits used up, rate limit, bad key) ends the run cleanly.
-- The run ends with a summary: rows checked, suggested, none found, failed, credits left (read from Hunter's free account call, `unknown` if it fails) and, if Prospeo is configured, how many lookups used Prospeo and its remaining credits.
+- **Goal: 20 emails per run** (`EMAIL_TARGET`, default 20). It works down the sheet over rows with a Website, no Verified email and no Suggested email, and stops when it has found 20, when the rows run out, after `EMAIL_MAX_ROWS` rows (default 100) or after `EMAIL_MAX_MINUTES` (default 30). If the three sources together cannot reach 20, that is fine.
+- **Three sources, in order, per row:** Hunter, then Prospeo (`PROSPEO_API_KEY`, `_2`, `_3`), then GetProspect (`GETPROSPECT_API_KEY`, `_2`, `_3`). The next source is asked only if the one before found nothing. With a founder name it uses each one's email finder; without one it looks up the founder/CEO at the domain. Any source whose credits, daily limit or key run out is skipped for the rest of the run (a second key of the same source takes over first). Unset keys are simply skipped. If Prospeo cannot find the founder's email, it tries another senior person at the company (co-founder, CTO, head of, support or engineering, at most two reveals) and marks the row `OTHER CONTACT ... ask to forward to founder`.
+- It writes only `Suggested email` and `Email confidence`. Hunter shows its score (needs `EMAIL_MIN_SCORE`, default 70); Prospeo and GetProspect have no score, so it shows their status, for example `VERIFIED via Prospeo` or `valid via GetProspect`. Their emails are used even if unverified (`PROSPEO_ONLY_VERIFIED=1` limits Prospeo to verified). It never writes Verified email or Status.
+- A row nobody could find gets `none found` and a note of who tried, for example `Hunter 0; Prospeo no match; GetProspect no match`. A later run asks only the sources not listed there (for example one you added since), so credits are not spent twice. A source that failed or ran out is not listed, so it is tried again next time. `DRY_RUN=1` prints only.
+- The run ends with a summary: rows checked, emails suggested against the target, none found, failed, how many each source found, and credits left per source (from their free account calls, `unknown` if one fails).
 
 You then check each suggestion, copy it to **Verified email** and set Status to `Ready`. Drafts are written elsewhere. Nothing in this project sends email.
 
@@ -34,7 +34,7 @@ Status meanings: Needs review and Needs email (waiting for an email suggestion),
 3. Run `pip install -r requirements.txt` then `python auth_setup.py`. Log in as the outreach Gmail. Copy the three values it prints.
 4. **Hunter key** (free hunter.io account).
 5. **GitHub**: create a **private** repo and push this folder (the `.gitignore` keeps secrets out). Then in Settings > Secrets and variables > Actions add:
-   - Secrets: `SHEET_ID`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `HUNTER_API_KEY`, and optionally `PROSPEO_API_KEY`.
+   - Secrets: `SHEET_ID`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `HUNTER_API_KEY`, and optionally `PROSPEO_API_KEY` and `GETPROSPECT_API_KEY`.
 6. **First run:** Actions tab > daily-email-finder > Run workflow with `dry_run = 1`. Read the log and the summary line, then run with `dry_run = 0`.
 
 The schedule is 09:30 Pakistan time. Keep the repo private and push something now and then: GitHub pauses schedules on repos with no activity for 60 days.
@@ -50,7 +50,7 @@ The schedule is 09:30 Pakistan time. Keep the repo private and push something no
 
 ## Limits to know about
 - The research reads page text. A widget that loads after the page may not show, so always check the site yourself before pressing Send.
-- Email finding is semi-automated: `find_emails.py` asks Hunter for an address for each 'Needs email' or 'Needs review' row (founder name + website) and writes it to 'Suggested email' with a confidence score, max 10 lookups per run. It never fills 'Verified email' and never changes Status. If a row has a website but no usable founder name, it falls back to Hunter Domain Search, picks one founder/CEO (else owner/head of product) from the results, ignores addresses like info@ and anything under the score threshold,. Both lookup types share the same per-run limit (`EMAIL_LOOKUP_LIMIT`, default 10), because Domain Search also uses Hunter credits. You check the suggestion, copy it to 'Verified email' and set Status to Ready.
+- Email finding is semi-automated: `find_emails.py` suggests an address per row (see the flow at the top), never fills 'Verified email' and never changes Status. You check each suggestion, copy it to 'Verified email' and set Status to Ready.
 - Lead discovery is manual: you add companies to the sheet yourself.
 - Tested here: logic and the Gmail/sheet state machine (15 tests with fakes) and the page reader on a local page. **Not tested live:** the Google APIs and the LLM call, because those need your credentials. Use the dry run first.
 
